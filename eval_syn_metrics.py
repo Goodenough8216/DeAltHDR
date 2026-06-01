@@ -298,10 +298,10 @@ def resolve_hdr_paths(gt_vis_path: str, pred_vis_path: str, hdr_gt_name: str, hd
 
 def parse_args():
     p = argparse.ArgumentParser(description='DeAltHDR evaluation: PSNR / SSIM / LPIPS / HDR-VDP-2')
-    p.add_argument('--gt_dir',  type=str, default='/hdd1/zhangshuohao/data/synthetic/test/gt', help='GT images root folder')
-    p.add_argument('--pred_dir',  type=str, default='/hdd1/zhangshuohao/data/syn_predicted', help='Predicted vis PNG folder')
+    p.add_argument('--gt_dir',  type=str, default='/home/zzl/4T/dataset/HDR_Video/DeAltHDR_Data/test/gt/', help='GT images root folder')
+    p.add_argument('--pred_dir',  type=str, default='/home/zzl/4T/dataset/HDR_Video/DeAltHDR_Data/predicted/', help='Predicted vis PNG folder')
     p.add_argument('--start_scene', type=int, default=1, help='Starting scene number to evaluate')
-    p.add_argument('--end_scene', type=int, default=5, help='Ending scene number to evaluate')
+    p.add_argument('--end_scene', type=int, default=10000, help='Ending scene number to evaluate')
     p.add_argument('--layout',    type=str, default='syn_test', choices=['syn_test', 'pair_list'])
     p.add_argument('--pair_file', type=str, default='', help='Two-column text file: pred_path gt_path')
     p.add_argument('--domain',    type=str, default='vis_uint16', choices=['vis_uint16', 'mulaw'],
@@ -309,7 +309,7 @@ def parse_args():
     p.add_argument('--gt_name',   type=str, default='rgb_vis_gt.png')
     p.add_argument('--crop',      type=int, default=10, help='Border pixels to crop')
     p.add_argument('--plus',      action='store_true', help='Use 16px crop instead of 10px')
-    p.add_argument('--device',    type=str, default='6', help='CUDA device index for LPIPS')
+    p.add_argument('--device',    type=str, default='0', help='CUDA device index for LPIPS')
     p.add_argument('--max_samples', type=int, default=-1, help='Max pairs to evaluate (-1 = all)')
     p.add_argument('--hdr_vdp',   action='store_true', help='Also compute HDR-VDP-2 Q score (Python impl, no MATLAB needed)')
     p.add_argument('--hdr_gt_name',   type=str, default='rgb_gt.hdr')
@@ -346,7 +346,7 @@ def main():
     device = torch.device(f'cuda:{args.device}' if torch.cuda.is_available() else 'cpu')
     try:
         import lpips
-        loss_fn = lpips.LPIPS(net='alex', version='0.1').to(device)
+        loss_fn = lpips.LPIPS(net='vgg', version='0.1').to(device)
     except ImportError:
         print('lpips not installed: pip install lpips', file=sys.stderr)
         sys.exit(1)

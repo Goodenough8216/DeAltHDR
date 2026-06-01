@@ -126,15 +126,15 @@ def infer_video(
 def parse_args():
     p = argparse.ArgumentParser(description='DeAltHDR Synthetic Inference')
     p.add_argument('-opt', type=str, required=True, help='YAML config (e.g. options/DeAltHDR.yml)')
-    p.add_argument('--ckpt', type=str, default='/home/wurenlong/zsh/DeAltHDR_new/experiments/DeAltHDR_dual_encoder_mixed_training/models/net_g_190000.pth',
+    p.add_argument('--ckpt', type=str, default='/home/zzl/4T/dataset/HDR_Video/Code/DeAltHDR_wjc/net_g_latest.pth',
                    help='Checkpoint path. Defaults to path.pretrain_network_g in yml.')
-    p.add_argument('--input_dir', type=str, default='/hdd1/zhangshuohao/data/synthetic/test/blur',
+    p.add_argument('--input_dir', type=str, default='/home/zzl/4T/dataset/HDR_Video/DeAltHDR_Data/test/input/',
                    help='Root folder containing scene sub-folders sequentially.')
     p.add_argument('--start_scene', type=int, default=1,
                    help='Starting scene number to process (inclusive). Default is 1.')
-    p.add_argument('--end_scene', type=int, default=5,
+    p.add_argument('--end_scene', type=int, default=10000,
                    help='Ending scene number to process (inclusive). Default is all.')
-    p.add_argument('--output_dir', type=str, default='/hdd1/zhangshuohao/data/syn_predicted',
+    p.add_argument('--output_dir', type=str, default='~/4T/dataset/HDR_Video/DeAltHDR_Data/predicted/',
                    help='Root output folder (sub-folder per scene will be created).')
     p.add_argument('--training_mode', type=str, default='mixed',
                    choices=['optical_flow', 'attention', 'mixed'])

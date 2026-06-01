@@ -11,3 +11,4 @@ venv/
 experiments/
 tb_logger/
 *.log
+*.pth
