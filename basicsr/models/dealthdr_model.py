@@ -47,10 +47,9 @@ class DeAltHDRModel(BaseModel):
         self.rankloss = loss.L1RankLoss()
         device = self.device
         
-        # init_scale=256: prevents fp16 overflow in bias gradient accumulation.
-        # mu=5000 tone mapping ≈ 587x gradient at near-zero output; bias sums over
-        # batch*H*W spatial dims → default scale 65536 causes fp16 overflow (NaN grad).
-        self.scaler = torch.cuda.amp.GradScaler(init_scale=256, growth_interval=200)
+        # bfloat16 mixed precision training (A6000 optimal settings)
+        # Note: bfloat16 does NOT need GradScaler
+        print("[INFO] Using bfloat16 mixed precision training (A6000 optimal)")
         self.temporal_spynet = SPyNet().to(self.device)
         self.lambda_temporal = opt.get("lambda_temporal", 0.1)
         
@@ -118,6 +117,14 @@ class DeAltHDRModel(BaseModel):
         lq, gt, _, _ = data
         self.lq = lq.to(self.device)   # keep FP32; autocast handles precision internally
         self.gt = gt.to(self.device)
+        
+        # PyTorch 2.x fix: 添加输入检查，防止无效输入
+        if torch.isnan(self.lq).any() or torch.isinf(self.lq).any():
+            print("[WARN] NaN/Inf detected in input LQ, replacing with zeros")
+            self.lq = torch.nan_to_num(self.lq, nan=0.0, posinf=1.0, neginf=0.0)
+        if torch.isnan(self.gt).any() or torch.isinf(self.gt).any():
+            print("[WARN] NaN/Inf detected in input GT, replacing with zeros")
+            self.gt = torch.nan_to_num(self.gt, nan=0.0, posinf=1.0, neginf=0.0)
 
     def get_sensitivity_for_sample(self, mode):
         """
@@ -168,8 +175,8 @@ class DeAltHDRModel(BaseModel):
                     frames.append(self.lq[:, frame_idx, :, :, :])
                 input_frames = torch.stack(frames, dim=1)
 
-            # Forward pass in fp16 (autocast for speed)
-            with torch.cuda.amp.autocast():
+            # bfloat16 forward pass: use autocast for compute, loss remains FP32
+            with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
                 out_g, _, _ = self.net_g(
                     input_frames, None, None,
                     exposure_type=batch_exposure,
@@ -199,6 +206,12 @@ class DeAltHDRModel(BaseModel):
             l_pix  = self.loss(out_g_tm, tgt_tm)
             vgg_pix = self.vggloss(out_g_tm, tgt_tm)
             loss_dict['l_pix'] = loss_dict['l_pix'] + l_pix + 0.5 * vgg_pix
+        
+        # 非线性 域调试信息
+        if current_iter % 100 == 0:
+            print(f"DEBUG iter={current_iter}: Raw GT max={target_g_images.max().item():.3f}, "
+                  f"miu_law(out) mean={out_g_tm.mean().item():.3f}, "
+                  f"l_pix={loss_dict['l_pix'].item():.4f}, l_temporal={loss_dict['l_temporal'].item():.6f}")
 
         loss_dict['l_pix'] = loss_dict['l_pix'] / frame_num
         loss_dict['l_temporal'] = loss_dict['l_temporal'] / max(frame_num - 1, 1)
@@ -207,14 +220,14 @@ class DeAltHDRModel(BaseModel):
         # Skip batch if loss is NaN/Inf to avoid weight corruption
         if torch.isnan(l_total) or torch.isinf(l_total):
             self.optimizer_g.zero_grad()
+            print(f"[WARN] NaN/Inf loss detected, skipping batch")
             self.log_dict = self.reduce_loss_dict(loss_dict)
             return
 
-        self.scaler.scale(l_total).backward()
-        self.scaler.unscale_(self.optimizer_g)
+        # FP32 training: direct backward without GradScaler
+        l_total.backward()
         torch.nn.utils.clip_grad_norm_(self.net_g.parameters(), max_norm=5.0)
-        self.scaler.step(self.optimizer_g)
-        self.scaler.update()
+        self.optimizer_g.step()
         self.log_dict = self.reduce_loss_dict(loss_dict)
 
     def test(self, sensitivity=15.0):

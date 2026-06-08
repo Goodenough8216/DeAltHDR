@@ -33,6 +33,19 @@ import torch.distributed as dist
 import os
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
+# PyTorch 2.x fix: Disable Flash Attention and Memory Efficient Attention
+# Force using math implementation for better numerical stability
+try:
+    torch.backends.cuda.enable_flash_sdp(False)
+    torch.backends.cuda.enable_mem_efficient_sdp(False)
+    torch.backends.cuda.enable_math_sdp(True)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    print("[INFO] Disabled Flash Attention and Memory Efficient Attention")
+except AttributeError:
+    # PyTorch 1.x doesn't have these attributes
+    pass
+
 def parse_options(is_train=True):
     parser = argparse.ArgumentParser()
     parser.add_argument(

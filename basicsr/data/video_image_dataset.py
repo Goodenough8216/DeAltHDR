@@ -41,11 +41,11 @@ class VideoImageDataset(data.Dataset):
             for path in dir_data:
                 self.apath.append(path)
                 self.dir_gt.append(os.path.join(path, 'gt'))
-                self.dir_input.append(os.path.join(path, 'blur'))
+                self.dir_input.append(os.path.join(path, 'input'))
         else:
             self.apath = dir_data
             self.dir_gt = os.path.join(self.apath, 'gt')
-            self.dir_input = os.path.join(self.apath, 'blur')
+            self.dir_input = os.path.join(self.apath, 'input')
         
     def _scan(self):
         if isinstance(self.dir_gt, list):

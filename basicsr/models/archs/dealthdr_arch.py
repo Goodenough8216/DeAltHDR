@@ -225,7 +225,8 @@ class BiasFree_LayerNorm(nn.Module):
 
     def forward(self, x):
         sigma = x.var(-1, keepdim=True, unbiased=False)
-        return x / torch.sqrt(sigma+1e-5) * self.weight
+        # PyTorch 2.x fix: 增加 epsilon 数值稳定性
+        return x / torch.sqrt(sigma + 1e-6) * self.weight
 
 class WithBias_LayerNorm(nn.Module):
     def __init__(self, normalized_shape):
@@ -243,7 +244,8 @@ class WithBias_LayerNorm(nn.Module):
     def forward(self, x):
         mu = x.mean(-1, keepdim=True)
         sigma = x.var(-1, keepdim=True, unbiased=False)
-        return (x - mu) / torch.sqrt(sigma+1e-5) * self.weight + self.bias
+        # PyTorch 2.x fix: 增加 epsilon 数值稳定性
+        return (x - mu) / torch.sqrt(sigma + 1e-6) * self.weight + self.bias
 
 class LayerNorm(nn.Module):
     def __init__(self, dim, LayerNorm_type):
@@ -272,7 +274,8 @@ def clipped_softmax(tensor, dim=-1):
     softmaxed = softmaxed.masked_fill(zero_mask, 0)
     
     non_zero_softmaxed_sum = softmaxed.sum(dim=dim, keepdim=True)
-    normalized_softmaxed = softmaxed / non_zero_softmaxed_sum
+    # PyTorch 2.x fix: 添加 epsilon 防止除零
+    normalized_softmaxed = softmaxed / (non_zero_softmaxed_sum + 1e-8)
     
     return normalized_softmaxed
 

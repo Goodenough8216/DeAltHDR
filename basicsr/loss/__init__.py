@@ -107,11 +107,18 @@ class VGGPerceptualLoss(torch.nn.Module):
     def __init__(self, device, resize=True):
         super(VGGPerceptualLoss, self).__init__()
         # 定义 VGG16 不同特征层
+        # PyTorch 2.x fix: 兼容 pretrained=True 和 weights='DEFAULT'
         blocks = []
-        blocks.append(torchvision.models.vgg16(pretrained=True).features[:4].eval())
-        blocks.append(torchvision.models.vgg16(pretrained=True).features[4:9].eval())
-        blocks.append(torchvision.models.vgg16(pretrained=True).features[9:16].eval())
-        blocks.append(torchvision.models.vgg16(pretrained=True).features[16:23].eval())
+        try:
+            # PyTorch 2.x 方式
+            vgg = torchvision.models.vgg16(weights='DEFAULT')
+        except TypeError:
+            # 兼容 PyTorch 1.x
+            vgg = torchvision.models.vgg16(pretrained=True)
+        blocks.append(vgg.features[:4].eval())
+        blocks.append(vgg.features[4:9].eval())
+        blocks.append(vgg.features[9:16].eval())
+        blocks.append(vgg.features[16:23].eval())
 
         # 冻结 VGG16 的参数（必须遍历 parameters()，不是 modules）
         for bl in blocks:
