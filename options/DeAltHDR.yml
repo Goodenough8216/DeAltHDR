@@ -3,8 +3,8 @@ model_type: DeAltHDRModel
 scale: 1
 num_gpu: 1
 manual_seed: 10
-n_sequence: 5 # n_frames for T-2,T-1,T,T+1,T+2
-dir_data: ['/home/zzl/4T/dataset/HDR_Video/DeAltHDR_Data/train/']
+n_sequence: 9 # n_frames for T-2,T-1,T,T+1,T+2 # 这是dataloader一个data的帧数，不是窗口长度，目前窗口长度是代码model硬写的5
+dir_data: ['/home/zzl/4T/dataset/HDR_Video/S2RHDR_Dataset/train/']
 n_colors: 3
 rgb_range: 1
 no_augment: False
@@ -71,13 +71,13 @@ refinement_ffw_type : "GFFW"
 datasets:
   train:
     name: gopro-train
-    filename_tmpl: '{}'
-    io_backend:
+    filename_tmpl: '{}' #弃用
+    io_backend: #弃用
       type: disk
 
-    gt_size: 128
-    use_flip: false
-    use_rot: false
+    gt_size: 128 #弃用
+    use_flip: false #弃用
+    use_rot: false #
 
     # data loader
     use_shuffle: true
@@ -88,17 +88,18 @@ datasets:
 
   val:
     name: mine-test
-    dir_data: ['/home/zzl/4T/dataset/HDR_Video/DeAltHDR_Data/test/']
+    dir_data: ['/home/zzl/4T/dataset/HDR_Video/S2RHDR_Dataset/val']
 
 path:
   pretrain_network_g: ~
   strict_load_g: true
   resume_state: ~
+  visualization: ~
 
 train:
   optim_g:
     type: AdamW
-    lr: !!float 4e-4
+    lr: !!float 4e-4 #4e-4
     weight_decay: 0
     betas: [0.9, 0.99]
     eps: !!float 1e-5
@@ -109,7 +110,7 @@ train:
     eta_min: !!float 1e-7
 
   total_iter: 200000
-  warmup_iter: -1 # no warm up
+  warmup_iter: 5000 # no warm up
 
   # losses
   pixel_opt:
@@ -119,7 +120,7 @@ train:
 
 # validation settings
 val:
-  val_freq: 2000
+  val_freq: 5000
   save_img: false
   grids: true
   crop_size: 192

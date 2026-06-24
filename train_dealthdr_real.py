@@ -129,7 +129,9 @@ def main():
     train_loader, train_sampler, total_epochs, total_iters = create_train_dataloader(opt, logger)
 
     if resume_state:
-        check_resume(opt, resume_state['iter'])
+        resume_iter = resume_state['iter']
+        check_resume(opt, resume_iter)
+        opt['path']['pretrain_network_g'] = osp.join(opt['path']['models'], f'net_g_{resume_iter}.pth')
         model = create_model(opt)
         model.resume_training(resume_state)
         start_epoch = resume_state['epoch']

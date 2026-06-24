@@ -179,7 +179,13 @@ class VideoImageDataset(data.Dataset):
             torch.from_numpy(np.ascontiguousarray(inputs[i].transpose(2, 0, 1))).float()
             for i in range(inputs.shape[0])
         ]
-        gt_tensors = np2Tensor(*gts, rgb_range=self.rgb_range, n_colors=self.n_colors)
+        
+        # 2. 【核心修复】处理 GT：你的 .exr 读入后已经是 float 线性数据，不再需要进行任何除以 255 的缩放
+        # 我们用跟 input 相同标准的纯手动手工转换，确保 16bit 浮点数真实范围不丢失
+        gt_tensors = [
+            torch.from_numpy(np.ascontiguousarray(gts[i].transpose(2, 0, 1))).float()
+            for i in range(gts.shape[0])
+        ]        
         
         return torch.stack(input_tensors), torch.stack(gt_tensors), filenames_prompts, filenames
 

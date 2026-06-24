@@ -166,7 +166,7 @@ def test_memory_usage():
     model.eval()
     
     # Test with different input sizes
-    test_sizes = [(1, 5, 3, 64, 64), (2, 5, 3, 128, 128), (1, 5, 3, 256, 256)]
+    test_sizes = [(1, 5, 3, 64, 64), (2, 5, 3, 128, 128), (1, 5, 3, 256, 256), (1, 5, 3, 1920, 1080)]
     
     for size in test_sizes:
         print(f"\nTesting with input size {size}:")

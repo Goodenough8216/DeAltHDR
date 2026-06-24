@@ -114,11 +114,12 @@ class DeAltHDRModel(BaseModel):
     
     # method to feed the data to the model.
     def feed_data(self, data):
-        lq, gt, _, _ = data
+        lq, gt, _, _, expos = data
         self.lq = lq.to(self.device)   # keep FP32; autocast handles precision internally
         self.gt = gt.to(self.device)
-        
-        # PyTorch 2.x fix: 添加输入检查，防止无效输入
+        self.expos = expos.to(self.device)  # [B, n_seq] exposure values per frame
+ 
+         # PyTorch 2.x fix
         if torch.isnan(self.lq).any() or torch.isinf(self.lq).any():
             print("[WARN] NaN/Inf detected in input LQ, replacing with zeros")
             self.lq = torch.nan_to_num(self.lq, nan=0.0, posinf=1.0, neginf=0.0)
@@ -153,36 +154,59 @@ class DeAltHDRModel(BaseModel):
 
         batch_mode = random.choice(['optical_flow', 'attention', 'mixed', 'mixed'])
         batch_sensitivity = self.get_sensitivity_for_sample(batch_mode)
-        batch_exposure = self.exposure_types[current_iter % len(self.exposure_types)]
 
         prev_out_g = None
 
-        for j in range(frame_num):
+        for j in range(2, frame_num - 2):
             target_g_images = self.gt[:, j, :, :, :]
+            is_long = self.expos[:, j] > 1.0  # [B] bool: True=long exposure, False=short
 
-            if j >= 2 and j < frame_num - 2:
-                input_frames = torch.stack([
-                    self.lq[:, j-2, :, :, :],
-                    self.lq[:, j-1, :, :, :],
-                    self.lq[:, j, :, :, :],
-                    self.lq[:, j+1, :, :, :],
-                    self.lq[:, j+2, :, :, :]
-                ], dim=1)
+            input_frames = torch.stack([
+                self.lq[:, j-2, :, :, :],
+                self.lq[:, j-1, :, :, :],
+                self.lq[:, j, :, :, :],
+                self.lq[:, j+1, :, :, :],
+                self.lq[:, j+2, :, :, :]
+            ], dim=1)
+
+            if is_long.all():
+                with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
+                    out_g, _, _ = self.net_g(
+                        input_frames, None, None,
+                        exposure_type='long',
+                        training_mode=batch_mode,
+                        sensitivity=batch_sensitivity
+                    )
+            elif (~is_long).all():
+                with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
+                    out_g, _, _ = self.net_g(
+                        input_frames, None, None,
+                        exposure_type='short',
+                        training_mode=batch_mode,
+                        sensitivity=batch_sensitivity
+                    )
             else:
-                frames = []
-                for offset in [-2, -1, 0, 1, 2]:
-                    frame_idx = max(0, min(frame_num-1, j + offset))
-                    frames.append(self.lq[:, frame_idx, :, :, :])
-                input_frames = torch.stack(frames, dim=1)
-
-            # bfloat16 forward pass: use autocast for compute, loss remains FP32
-            with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
-                out_g, _, _ = self.net_g(
-                    input_frames, None, None,
-                    exposure_type=batch_exposure,
-                    training_mode=batch_mode,
-                    sensitivity=batch_sensitivity
-                )
+                B = target_g_images.shape[0]
+                with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
+                    if is_long.any():
+                        out_long, _, _ = self.net_g(
+                            input_frames[is_long], None, None,
+                            exposure_type='long',
+                            training_mode=batch_mode,
+                            sensitivity=batch_sensitivity
+                        )
+                    if (~is_long).any():
+                        out_short, _, _ = self.net_g(
+                            input_frames[~is_long], None, None,
+                            exposure_type='short',
+                            training_mode=batch_mode,
+                            sensitivity=batch_sensitivity
+                        )
+                out_g = torch.empty(B, *out_long.shape[1:], device=target_g_images.device, dtype=out_long.dtype)
+                if is_long.any():
+                    out_g[is_long] = out_long
+                if (~is_long).any():
+                    out_g[~is_long] = out_short
 
             # All loss computation in fp32 to prevent fp16 overflow.
             # out_g can be fp16; .float() ensures tone mapping and loss are fp32.
@@ -210,11 +234,12 @@ class DeAltHDRModel(BaseModel):
         # 非线性 域调试信息
         if current_iter % 100 == 0:
             print(f"DEBUG iter={current_iter}: Raw GT max={target_g_images.max().item():.3f}, "
-                  f"miu_law(out) mean={out_g_tm.mean().item():.3f}, "
+                  f"miu_law(out) mean={out_g_tm.mean().item():.3f},  miu_law(gt) mean={tgt_tm.mean().item():.3f}, "
                   f"l_pix={loss_dict['l_pix'].item():.4f}, l_temporal={loss_dict['l_temporal'].item():.6f}")
 
-        loss_dict['l_pix'] = loss_dict['l_pix'] / frame_num
-        loss_dict['l_temporal'] = loss_dict['l_temporal'] / max(frame_num - 1, 1)
+        effective_frame_num = max(frame_num - 4, 1)
+        loss_dict['l_pix'] = loss_dict['l_pix'] / effective_frame_num
+        loss_dict['l_temporal'] = loss_dict['l_temporal'] / max(effective_frame_num - 1, 1)
         l_total = loss_dict['l_pix'] + self.lambda_temporal * loss_dict['l_temporal']
 
         # Skip batch if loss is NaN/Inf to avoid weight corruption
@@ -231,12 +256,6 @@ class DeAltHDRModel(BaseModel):
         self.log_dict = self.reduce_loss_dict(loss_dict)
 
     def test(self, sensitivity=15.0):
-        """
-        Test function with configurable sensitivity for dynamic FLOPs adjustment
-        
-        Args:
-            sensitivity: Sensitivity parameter for FGMA (default 15.0 for balanced mode)
-        """
         self.net_g.eval()
         with torch.no_grad():
             self.outputs_list = []
@@ -244,37 +263,58 @@ class DeAltHDRModel(BaseModel):
             self.lq_lists = []
             frame_num = self.lq.shape[1]
             k_cache, v_cache = None, None
-            
-            for j in range(frame_num):
+            has_expos = hasattr(self, 'expos') and self.expos is not None
+
+            for j in range(2, frame_num - 2):
                 target_g_images = self.gt[:, j, :, :, :]    
-                
+                if has_expos:
+                    is_long = self.expos[:, j] > 1.0
+
                 # Prepare input frames: T-2, T-1, T, T+1, T+2
-                if j >= 2 and j < frame_num - 2:
-                    input_frames = torch.stack([
-                        self.lq[:, j-2, :, :, :],  # T-2
-                        self.lq[:, j-1, :, :, :],  # T-1
-                        self.lq[:, j, :, :, :],    # T
-                        self.lq[:, j+1, :, :, :],  # T+1
-                        self.lq[:, j+2, :, :, :]   # T+2
-                    ], dim=1)  # [B, 5, C, H, W]
-                else:
-                    # Handle edge cases by padding with current frame
-                    frames = []
-                    for offset in [-2, -1, 0, 1, 2]:
-                        frame_idx = max(0, min(frame_num-1, j + offset))
-                        frames.append(self.lq[:, frame_idx, :, :, :])
-                    input_frames = torch.stack(frames, dim=1)
-                
+                input_frames = torch.stack([
+                    self.lq[:, j-2, :, :, :],  # T-2
+                    self.lq[:, j-1, :, :, :],  # T-1
+                    self.lq[:, j, :, :, :],    # T
+                    self.lq[:, j+1, :, :, :],  # T+1
+                    self.lq[:, j+2, :, :, :]   # T+2
+                ], dim=1)  # [B, 5, C, H, W]
+
                 # Use mixed mode for testing with specified sensitivity
-                out_g, k_cache, v_cache = self.net_g(
-                    input_frames.float(), 
-                    k_cache, 
-                    v_cache,
-                    exposure_type='long',  # Default to long exposure for testing
-                    training_mode='mixed',
-                    sensitivity=sensitivity
-                )
-                
+                if has_expos and not (is_long.all() or (~is_long).all()):
+                    B = target_g_images.shape[0]
+                    if is_long.any():
+                        out_long, _, _ = self.net_g(
+                            input_frames[is_long].float(),
+                            None, None,
+                            exposure_type='long',
+                            training_mode='mixed',
+                            sensitivity=sensitivity
+                        )
+                    if (~is_long).any():
+                        out_short, _, _ = self.net_g(
+                            input_frames[~is_long].float(),
+                            None, None,
+                            exposure_type='short',
+                            training_mode='mixed',
+                            sensitivity=sensitivity
+                        )
+                    out_g = torch.empty(B, *out_long.shape[1:], device=target_g_images.device, dtype=out_long.dtype)
+                    if is_long.any():
+                        out_g[is_long] = out_long
+                    if (~is_long).any():
+                        out_g[~is_long] = out_short
+                    k_cache, v_cache = None, None
+                else:
+                    exp_type = 'long' if (not has_expos or is_long.all()) else 'short'
+                    out_g, k_cache, v_cache = self.net_g(
+                        input_frames.float(), 
+                        k_cache, 
+                        v_cache,
+                        exposure_type=exp_type,
+                        training_mode='mixed',
+                        sensitivity=sensitivity
+                    )
+
                 self.outputs_list.append(out_g)
                 self.gt_lists.append(target_g_images)
                 self.lq_lists.append(self.lq[:, j,:, :, :])

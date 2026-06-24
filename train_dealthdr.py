@@ -198,7 +198,9 @@ def main():
     
     if resume_state:  # resume training
         print("resuming is True")
-        check_resume(opt, resume_state['iter'])
+        resume_iter = resume_state['iter']
+        check_resume(opt, resume_iter)
+        opt['path']['pretrain_network_g'] = osp.join(opt['path']['models'], f'net_g_{resume_iter}.pth')
         model = create_model(opt)
         model.resume_training(resume_state)  # handle optimizers and scheduler
         logger.info(f"Resuming training from epoch: {resume_state['epoch']}, "
