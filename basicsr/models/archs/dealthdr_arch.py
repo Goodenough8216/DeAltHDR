@@ -50,7 +50,8 @@ def make_model(opt):
         'num_frames_tocache': opt.get('num_frames_tocache', 4),
         'use_dual_encoder': opt.get('use_dual_encoder', True),
         'training_mode': opt.get('training_mode', 'mixed'),
-        'sensitivity': opt.get('sensitivity', 15.0)  # Default sensitivity parameter
+        'sensitivity': opt.get('sensitivity', 15.0),  # Default sensitivity parameter
+        'window_size': opt.get('window_size', 5),  # Sliding window size (odd, >=3)
     }
     return DeAltHDR(**model_config)
 
@@ -790,7 +791,8 @@ class DeAltHDR(nn.Module):
         # New parameters for dual encoder and training modes
         use_dual_encoder=True,
         training_mode='mixed',  # 'optical_flow', 'attention', 'mixed'
-        sensitivity=15.0):      # Default sensitivity parameter
+        sensitivity=15.0,      # Default sensitivity parameter
+        window_size=5):         # Sliding window size (odd, >=3)
         super(DeAltHDR, self).__init__()
         if use_both_input:
             inp_channels *= 2
@@ -799,6 +801,13 @@ class DeAltHDR(nn.Module):
         self.training_mode = training_mode
         self.num_heads = num_heads_blks
         self.sensitivity = sensitivity
+
+        # Sliding window config
+        assert window_size % 2 == 1 and window_size >= 3, \
+            f"window_size must be odd and >=3, got {window_size}"
+        self.window_size = window_size
+        self.half_window = window_size // 2          # e.g., 5 → 2
+        self.num_neighbors = window_size - 1          # e.g., 5 → 4
         
         # Dual encoder for long/short exposure
         if use_dual_encoder:
@@ -923,10 +932,10 @@ class DeAltHDR(nn.Module):
         self.fgma_l2 = FlowGuidedMaskedAttention(int(dim*2**1), num_heads_blks[1], bias, num_frames_tocache, sensitivity)
         self.fgma_l1 = FlowGuidedMaskedAttention(int(dim*1),    num_heads_blks[0], bias, num_frames_tocache, sensitivity)
 
-        # HDR Fusion: merges current + 4 aligned neighbor features (5-way)
-        self.hdr_fusion_l3 = HDRFusionNet(int(dim*2**2), num_neighbors=4, bias=bias)
-        self.hdr_fusion_l2 = HDRFusionNet(int(dim*2**1), num_neighbors=4, bias=bias)
-        self.hdr_fusion_l1 = HDRFusionNet(int(dim*1),    num_neighbors=4, bias=bias)
+        # HDR Fusion: merges current + N aligned neighbor features
+        self.hdr_fusion_l3 = HDRFusionNet(int(dim*2**2), num_neighbors=self.num_neighbors, bias=bias)
+        self.hdr_fusion_l2 = HDRFusionNet(int(dim*2**1), num_neighbors=self.num_neighbors, bias=bias)
+        self.hdr_fusion_l1 = HDRFusionNet(int(dim*1),    num_neighbors=self.num_neighbors, bias=bias)
 
         self.ending = nn.Conv2d(in_channels=int(dim*1),
                                  out_channels=out_channels,
@@ -943,7 +952,8 @@ class DeAltHDR(nn.Module):
         Forward pass with support for dual encoder and mixed training modes
         
         Args:
-            inp_img_: Input frames [B, T, C, H, W] where T=5 for T-2,T-1,T,T+1,T+2
+            inp_img_: Input frames [B, T, C, H, W] where T = window_size (odd >=3).
+                      Center frame at index half_window = window_size // 2.
             k_cached: Cached keys (list of caches for each level)
             v_cached: Cached values (list of caches for each level)
             exposure_type: 'long' or 'short' exposure type
@@ -951,7 +961,8 @@ class DeAltHDR(nn.Module):
             sensitivity: Sensitivity parameter 's' for dynamic FGMA (default: 15.0)
         """
         B, T, C, H, W = inp_img_.shape
-        assert T == 5, f"Expected 5 frames (T-2,T-1,T,T+1,T+2), got {T}"
+        assert T == self.window_size, \
+            f"Expected {self.window_size} frames (window_size), got {T}"
 
         # Gamma concatenation is done in the data pipeline (apply_hdr_preprocessing).
         # When use_both_input=True the dataset already outputs 2*n_colors channels.
@@ -961,12 +972,18 @@ class DeAltHDR(nn.Module):
             k_cached = [None] * 8  # 3 encoders + 1 middle + 3 decoders + 1 refinement
             v_cached = [None] * 8
 
-        # Extract frames: T-2, T-1, T (current), T+1, T+2
-        frame_t_minus_2 = inp_img_[:, 0, :, :, :]
-        frame_t_minus_1 = inp_img_[:, 1, :, :, :]
-        frame_t = inp_img_[:, 2, :, :, :]  # Current frame
-        frame_t_plus_1 = inp_img_[:, 3, :, :, :]
-        frame_t_plus_2 = inp_img_[:, 4, :, :, :]
+        # Extract center frame and neighbor frames dynamically
+        center_idx = self.half_window  # e.g., 2 for window_size=5
+        frame_t = inp_img_[:, center_idx, :, :, :]  # Current (center) frame
+
+        # Neighbor frames: all frames except the center one
+        neighbor_indices = [i for i in range(T) if i != center_idx]
+        neighbor_frames = [inp_img_[:, i, :, :, :] for i in neighbor_indices]
+
+        # Exposure parity for alternating sequence {EV-2, EV+1, EV-2, ...}:
+        #   even offset from center → SAME exposure as T
+        #   odd  offset from center → OPPOSITE exposure
+        nb_same_exposure = [(abs(i - center_idx) % 2 == 0) for i in neighbor_indices]
         
         # Determine training mode
         # Select encoder based on exposure type
@@ -1002,12 +1019,8 @@ class DeAltHDR(nn.Module):
         inp_latent = self.down3_4(out_enc_level3)
         latent, k_cached[3], v_cached[3], _ = self.latent(inp_latent, k_cached[3], v_cached[3])
 
-        # ============ ENCODER: encode all 4 neighbor frames at all 3 levels ============
-        neighbor_frames = [frame_t_minus_2, frame_t_minus_1, frame_t_plus_1, frame_t_plus_2]
-        # Exposure parity in alternating sequence {EV-2, EV+1, EV-2, ...}:
-        #   T-2 and T+2 share the SAME exposure as T; T-1 and T+1 are OPPOSITE.
-        # same_as_current=True for offsets ±2, False for offsets ±1
-        nb_same_exposure = [True, False, False, True]
+        # ============ ENCODER: encode all neighbor frames at all 3 levels ============
+        # neighbor_frames and nb_same_exposure computed dynamically above
         nb_l1_list, nb_l2_list, nb_l3_list = [], [], []
         for nb_frame, same_exp in zip(neighbor_frames, nb_same_exposure):
             if self.use_dual_encoder and exposure_type is not None:
@@ -1043,9 +1056,8 @@ class DeAltHDR(nn.Module):
         frame_t_flow = frame_t[:, :n_flow_ch]
         neighbor_frames_flow = [f[:, :n_flow_ch] for f in neighbor_frames]
 
-        # Pre-compute bidirectional flows for all 4 neighbors ONCE at image resolution.
+        # Pre-compute bidirectional flows for all neighbors ONCE at image resolution.
         # All three FGMA decoder levels will reuse these (resize internally).
-        # This reduces SpyNet calls from 24 to 8 per forward pass.
         precomputed_flows = [
             self.fgma_l3.compute_flow_mask(frame_t_flow, nb_img, sensitivity)
             for nb_img in neighbor_frames_flow

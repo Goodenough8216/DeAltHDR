@@ -144,6 +144,18 @@ class RenderFlowDataset(Dataset):
         else:
             raise ValueError(f"Don not support read func({self.read_fun}), opencv or pyexr")
 
+    def _mirror_index(self, idx):
+        if self.num_frames <= 1:
+            return 0
+        period = 2 * self.num_frames - 2
+        idx = idx % period
+        if idx >= self.num_frames:
+            idx = period - idx
+        return idx
+
+    def _mirror_indices(self, indices):
+        return [self._mirror_index(idx) for idx in indices]
+
     def get_scale(self, img):
         scale_ = 1.0
         if self.scale == "percentile":
@@ -177,7 +189,8 @@ class RenderFlowDataset(Dataset):
         scene_dir = os.path.join(self.root_dir, "gt", scene_name)
         if self.is_training:
             self.extra_frame = random.randint(1, 4)
-            frame = random.randint(self.begin_frame, self.end_frame - self.nframes - self.extra_frame)
+            max_start = max(self.begin_frame, self.end_frame - self.nframes - self.extra_frame)
+            frame = random.randint(self.begin_frame, max_start)
             img_idxs = list(range(frame, frame + self.nframes + self.extra_frame))
             img_idxs = random.sample(img_idxs, self.nframes)
         else:
@@ -186,6 +199,7 @@ class RenderFlowDataset(Dataset):
 
         if self.is_training and np.random.random() > 0.5:
             img_idxs = img_idxs[::-1]
+        img_idxs = self._mirror_indices(img_idxs)
         img_paths = [os.path.join(scene_dir, f'{idx:04d}{self.ext}') for idx in img_idxs]
         if self.nexps == 2:
             exposures = self._get_2exposures(index)

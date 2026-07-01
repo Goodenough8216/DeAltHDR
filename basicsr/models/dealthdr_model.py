@@ -52,11 +52,18 @@ class DeAltHDRModel(BaseModel):
         print("[INFO] Using bfloat16 mixed precision training (A6000 optimal)")
         self.temporal_spynet = SPyNet().to(self.device)
         self.lambda_temporal = opt.get("lambda_temporal", 0.1)
+        self.lambda_temporal_warmup_iters = opt.get("lambda_temporal_warmup_iters", 10000)
         
         # Training mode configuration
         self.training_mode = opt.get('training_mode', 'mixed')
         self.use_dual_encoder = opt.get('use_dual_encoder', True)
         self.exposure_types = ['long', 'short']  # Alternating exposure types
+
+        # Sliding window configuration
+        self.window_size = opt.get('window_size', 5)
+        assert self.window_size % 2 == 1 and self.window_size >= 3, \
+            f"window_size must be odd and >=3, got {self.window_size}"
+        self.half_window = self.window_size // 2
 
     def init_training_settings(self):
         self.net_g.train()
@@ -156,18 +163,17 @@ class DeAltHDRModel(BaseModel):
         batch_sensitivity = self.get_sensitivity_for_sample(batch_mode)
 
         prev_out_g = None
+        half_win = self.half_window
 
-        for j in range(2, frame_num - 2):
+        for j in range(half_win, frame_num - half_win):
             target_g_images = self.gt[:, j, :, :, :]
             is_long = self.expos[:, j] > 1.0  # [B] bool: True=long exposure, False=short
 
-            input_frames = torch.stack([
-                self.lq[:, j-2, :, :, :],
-                self.lq[:, j-1, :, :, :],
-                self.lq[:, j, :, :, :],
-                self.lq[:, j+1, :, :, :],
-                self.lq[:, j+2, :, :, :]
-            ], dim=1)
+            # Build input window: [j-half_win, ..., j, ..., j+half_win]
+            input_frames = torch.stack(
+                [self.lq[:, j + offset, :, :, :] for offset in range(-half_win, half_win + 1)],
+                dim=1
+            )
 
             if is_long.all():
                 with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
@@ -212,7 +218,10 @@ class DeAltHDRModel(BaseModel):
             # out_g can be fp16; .float() ensures tone mapping and loss are fp32.
             out_g_fp32 = out_g.float()
 
-            # Temporal loss: L_time = ||O_t - W(O_{t-1}, F_{t->t-1})||_1
+            # Compute tone-mapped output first (used by both temporal and pixel loss)
+            out_g_tm = torch.log1p(5000.0 * out_g_fp32.clamp(min=0)) / _LOG_DENOM
+
+            # Temporal loss in mu-law domain: L_time = ||T(O_t) - T(W(O_{t-1}, F_{t->t-1}))||_1
             if j > 0 and prev_out_g is not None:
                 cur_lq  = self.lq[:, j,     :, :, :].float()
                 prev_lq = self.lq[:, j - 1, :, :, :].float()
@@ -220,12 +229,12 @@ class DeAltHDRModel(BaseModel):
                 with torch.no_grad():
                     flow = self.temporal_spynet(cur_lq[:, :flow_ch], prev_lq[:, :flow_ch])
                 warped_prev = warp(prev_out_g.detach().float(), flow)
-                loss_dict['l_temporal'] = loss_dict['l_temporal'] + self.loss(out_g_fp32, warped_prev)
+                warped_prev_tm = torch.log1p(5000.0 * warped_prev.clamp(min=0)) / _LOG_DENOM
+                loss_dict['l_temporal'] = loss_dict['l_temporal'] + self.loss(out_g_tm, warped_prev_tm)
 
             prev_out_g = out_g
 
             # Reconstruction loss in tone-mapped domain (Eq. 9-10), always fp32
-            out_g_tm = torch.log1p(5000.0 * out_g_fp32.clamp(min=0)) / _LOG_DENOM
             tgt_tm   = torch.log1p(5000.0 * target_g_images.float().clamp(min=0)) / _LOG_DENOM
             l_pix  = self.loss(out_g_tm, tgt_tm)
             vgg_pix = self.vggloss(out_g_tm, tgt_tm)
@@ -233,14 +242,18 @@ class DeAltHDRModel(BaseModel):
         
         # 非线性 域调试信息
         if current_iter % 100 == 0:
-            print(f"DEBUG iter={current_iter}: Raw GT max={target_g_images.max().item():.3f}, "
-                  f"miu_law(out) mean={out_g_tm.mean().item():.3f},  miu_law(gt) mean={tgt_tm.mean().item():.3f}, "
-                  f"l_pix={loss_dict['l_pix'].item():.4f}, l_temporal={loss_dict['l_temporal'].item():.6f}")
+            print(f"DEBUG iter={current_iter}: out_g raw [mean={out_g_fp32.mean().item():.4f} max={out_g_fp32.max().item():.3f} min={out_g_fp32.min().item():.4f}], "
+                  f"GT raw max={target_g_images.max().item():.3f}, "
+                  f"mu(out)={out_g_tm.mean().item():.3f} mu(gt)={tgt_tm.mean().item():.3f}, "
+                  f"l_pix={loss_dict['l_pix'].item():.4f} l_temporal={loss_dict['l_temporal'].item():.6f}")
 
-        effective_frame_num = max(frame_num - 4, 1)
+        effective_frame_num = max(frame_num - self.window_size + 1, 1)
         loss_dict['l_pix'] = loss_dict['l_pix'] / effective_frame_num
         loss_dict['l_temporal'] = loss_dict['l_temporal'] / max(effective_frame_num - 1, 1)
-        l_total = loss_dict['l_pix'] + self.lambda_temporal * loss_dict['l_temporal']
+
+        # Temporal loss warmup: linear ramp from 0 to lambda_temporal
+        lambda_t = self.lambda_temporal * min(1.0, current_iter / max(1, self.lambda_temporal_warmup_iters))
+        l_total = loss_dict['l_pix'] + lambda_t * loss_dict['l_temporal']
 
         # Skip batch if loss is NaN/Inf to avoid weight corruption
         if torch.isnan(l_total) or torch.isinf(l_total):
@@ -265,19 +278,18 @@ class DeAltHDRModel(BaseModel):
             k_cache, v_cache = None, None
             has_expos = hasattr(self, 'expos') and self.expos is not None
 
-            for j in range(2, frame_num - 2):
+            half_win = self.half_window
+
+            for j in range(half_win, frame_num - half_win):
                 target_g_images = self.gt[:, j, :, :, :]    
                 if has_expos:
                     is_long = self.expos[:, j] > 1.0
 
-                # Prepare input frames: T-2, T-1, T, T+1, T+2
-                input_frames = torch.stack([
-                    self.lq[:, j-2, :, :, :],  # T-2
-                    self.lq[:, j-1, :, :, :],  # T-1
-                    self.lq[:, j, :, :, :],    # T
-                    self.lq[:, j+1, :, :, :],  # T+1
-                    self.lq[:, j+2, :, :, :]   # T+2
-                ], dim=1)  # [B, 5, C, H, W]
+                # Build input window: [j-half_win, ..., j, ..., j+half_win]
+                input_frames = torch.stack(
+                    [self.lq[:, j + offset, :, :, :] for offset in range(-half_win, half_win + 1)],
+                    dim=1
+                )  # [B, window_size, C, H, W]
 
                 # Use mixed mode for testing with specified sensitivity
                 if has_expos and not (is_long.all() or (~is_long).all()):
