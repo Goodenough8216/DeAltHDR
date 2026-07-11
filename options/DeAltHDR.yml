@@ -17,12 +17,13 @@ max_corrupted_retry: 100
 model: dealthdr_arch
 
 # DeAltHDR specific parameters
-use_dual_encoder: True
+use_dual_encoder: False # True 
 training_mode: mixed  # 'optical_flow', 'attention', 'mixed'
 num_frames_tocache: 4  # = window_size - 1, FHR 缓存的邻居帧数
 sensitivity: 15.0  # Default sensitivity parameter for FGMA (s=15 for balanced mode)
 lambda_temporal: 0.05  # Temporal consistency loss weight (halved from default 0.1)
-lambda_temporal_warmup_iters: 10000  # Linear warmup iters for lambda_temporal (0 → target)
+lambda_temporal_warmup_iters: 20000  # Linear warmup iters for lambda_temporal (0 → target)
+lambda_temporal_start_iter: 20000  # Iteration at which temporal loss starts (0 before, linear warmup after)
 
 pretrain_models_dir: None
 type: deblurring
@@ -85,9 +86,10 @@ datasets:
     # data loader
     use_shuffle: true
     num_worker_per_gpu: 6
-    batch_size_per_gpu: 4
+    batch_size_per_gpu: 4 # 4
     dataset_enlarge_ratio: 1
-    prefetch_mode: ~
+    prefetch_mode: cuda
+    pin_memory: true
 
   val:
     name: mine-test
@@ -105,7 +107,7 @@ train:
     lr: !!float 4e-4 #4e-4
     weight_decay: 0
     betas: [0.9, 0.99]
-    eps: !!float 1e-5
+    eps: !!float 1e-3 # 1e-5
  
   scheduler:
     type: TrueCosineAnnealingLR

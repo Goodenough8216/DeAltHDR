@@ -70,22 +70,23 @@ def to_4d(x,h,w):
 def warp(x, flow):
     """Warp image x according to flow field"""
     B, C, H, W = x.size()
-    # Create coordinate grid
-    xx = torch.arange(0, W).view(1, -1).repeat(H, 1)
-    yy = torch.arange(0, H).view(-1, 1).repeat(1, W)
-    xx = xx.view(1, 1, H, W).repeat(B, 1, 1, 1)
-    yy = yy.view(1, 1, H, W).repeat(B, 1, 1, 1)
-    grid = torch.cat((xx, yy), 1).float()
-    
-    if x.is_cuda:
-        grid = grid.cuda()
-    
+    # Create coordinate grid directly on the same device as x (CUDA-graph friendly)
+    device = x.device
+    yy, xx = torch.meshgrid(
+        torch.arange(H, device=device, dtype=torch.float32),
+        torch.arange(W, device=device, dtype=torch.float32),
+        indexing='ij'
+    )
+    xx = xx[None, None, :, :].expand(B, 1, H, W)
+    yy = yy[None, None, :, :].expand(B, 1, H, W)
+    grid = torch.cat((xx, yy), dim=1)
+
     vgrid = grid + flow
     vgrid[:, 0, :, :] = 2.0 * vgrid[:, 0, :, :] / max(W - 1, 1) - 1.0
     vgrid[:, 1, :, :] = 2.0 * vgrid[:, 1, :, :] / max(H - 1, 1) - 1.0
-    
+
     vgrid = vgrid.permute(0, 2, 3, 1)
-    output = F.grid_sample(x, vgrid, mode='bilinear', padding_mode='border')
+    output = F.grid_sample(x, vgrid, mode='bilinear', padding_mode='border', align_corners=True)
     return output
 
 def resize_flow(flow, target_h, target_w):
