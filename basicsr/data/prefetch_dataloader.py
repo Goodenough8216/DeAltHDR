@@ -108,16 +108,22 @@ class CUDAPrefetcher():
 
     def preload(self):
         try:
-            self.batch = next(self.loader)  # self.batch is a dict
+            self.batch = next(self.loader)
         except StopIteration:
             self.batch = None
             return None
         # put tensors to gpu
         with torch.cuda.stream(self.stream):
-            for k, v in self.batch.items():
-                if torch.is_tensor(v):
-                    self.batch[k] = self.batch[k].to(
-                        device=self.device, non_blocking=True)
+            if isinstance(self.batch, dict):
+                for k, v in self.batch.items():
+                    if torch.is_tensor(v):
+                        self.batch[k] = self.batch[k].to(
+                            device=self.device, non_blocking=True)
+            elif isinstance(self.batch, (list, tuple)):
+                self.batch = type(self.batch)(
+                    v.to(device=self.device, non_blocking=True) if torch.is_tensor(v) else v
+                    for v in self.batch
+                )
 
     def next(self):
         torch.cuda.current_stream().wait_stream(self.stream)

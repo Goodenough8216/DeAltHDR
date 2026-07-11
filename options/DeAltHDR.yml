@@ -3,8 +3,9 @@ model_type: DeAltHDRModel
 scale: 1
 num_gpu: 1
 manual_seed: 10
-n_sequence: 9 # n_frames for T-2,T-1,T,T+1,T+2 # 这是dataloader一个data的帧数，不是窗口长度，目前窗口长度是代码model硬写的5
-dir_data: ['/home/zzl/4T/dataset/HDR_Video/S2RHDR_Dataset/train/']
+n_sequence: 7 # dataloader 每次采样的总帧数，必须 >= window_size ；目前让窗口滑5次，比窗口大小正好大4
+window_size: 3 # 滑动窗口大小（奇数，>=3），如 5 = T-2,T-1,T,T+1,T+2
+dir_data: ['/hdd2/wjc/dataset/S2RHDR_Dataset/train/']
 n_colors: 3
 rgb_range: 1
 no_augment: False
@@ -16,10 +17,13 @@ max_corrupted_retry: 100
 model: dealthdr_arch
 
 # DeAltHDR specific parameters
-use_dual_encoder: True
+use_dual_encoder: False # True 
 training_mode: mixed  # 'optical_flow', 'attention', 'mixed'
-num_frames_tocache: 4  # T-2,T-1,T+1,T+2
+num_frames_tocache: 2  # = window_size - 1, FHR 缓存的邻居帧数
 sensitivity: 15.0  # Default sensitivity parameter for FGMA (s=15 for balanced mode)
+lambda_temporal: 0.05  # Temporal consistency loss weight (halved from default 0.1)
+lambda_temporal_warmup_iters: 20000  # Linear warmup iters for lambda_temporal (0 → target)
+lambda_temporal_start_iter: 20000  # Iteration at which temporal loss starts (0 before, linear warmup after)
 
 pretrain_models_dir: None
 type: deblurring
@@ -82,13 +86,14 @@ datasets:
     # data loader
     use_shuffle: true
     num_worker_per_gpu: 6
-    batch_size_per_gpu: 4
+    batch_size_per_gpu: 4 # 4
     dataset_enlarge_ratio: 1
-    prefetch_mode: ~
+    prefetch_mode: cuda
+    pin_memory: true
 
   val:
     name: mine-test
-    dir_data: ['/home/zzl/4T/dataset/HDR_Video/S2RHDR_Dataset/val']
+    dir_data: ['/hdd2/wjc/dataset/S2RHDR_Dataset/val']
 
 path:
   pretrain_network_g: ~
@@ -102,7 +107,7 @@ train:
     lr: !!float 4e-4 #4e-4
     weight_decay: 0
     betas: [0.9, 0.99]
-    eps: !!float 1e-5
+    eps: !!float 1e-3 # 1e-5
  
   scheduler:
     type: TrueCosineAnnealingLR

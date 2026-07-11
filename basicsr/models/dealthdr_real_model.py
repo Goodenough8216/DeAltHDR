@@ -16,13 +16,16 @@ from basicsr.models.dealthdr_model import create_video_model
 import basicsr.loss as loss
 
 _LOG_DENOM = math.log(1.0 + 5000.0)
-_IDX_CENTER = 2  # center frame in {T-2, T-1, T, T+1, T+2}
+
+# GA / GB offsets are the relative temporal distances used by Algorithm 1 to
+# pick long-exposure (GA: ±2k) and short-exposure (GB: ±(2k-1)) neighbors.
+# These are independent of window_size — they describe the alternating pattern.
 _GA_OFFSETS = (2, 4, 6)   # long-exposure neighbors: t ± 2k
 _GB_OFFSETS = (1, 3, 5)   # short-exposure neighbors: t ± (2k-1)
 
 
-def _neighbor_pool(center_rel, offsets, window_size=5):
-    """Indices inside a 5-frame window that match Algorithm 1 pools."""
+def _neighbor_pool(center_rel, offsets, window_size):
+    """Indices inside a temporal window that match Algorithm 1 pools."""
     pool = []
     for off in offsets:
         for sign in (-1, 1):
@@ -32,24 +35,24 @@ def _neighbor_pool(center_rel, offsets, window_size=5):
     return pool
 
 
-def sample_motion_subset_indices(window_size=5, center_rel=_IDX_CENTER):
+def sample_motion_subset_indices(window_size, center_rel):
     """Random long- and short-exposure neighbors (motion-enhanced sampling)."""
     ga_pool = _neighbor_pool(center_rel, _GA_OFFSETS, window_size)
     gb_pool = _neighbor_pool(center_rel, _GB_OFFSETS, window_size)
     if not ga_pool or not gb_pool:
-        raise ValueError('Empty GA/GB pool — need a 5-frame temporal window.')
+        raise ValueError(f'Empty GA/GB pool — need a window_size >= 5, got {window_size}.')
     return random.choice(ga_pool), random.choice(gb_pool)
 
 
-def build_subset_input(frames_5, idx_a, idx_b, idx_center=_IDX_CENTER):
+def build_subset_input(frames_win, idx_a, idx_b, center_idx):
     """
-    Pack 3-frame subset into a 5-frame tensor for DeAltHDR (T must be 5).
+    Pack 3-frame subset into the full window tensor for DeAltHDR.
     Unused temporal slots are filled with the center frame.
     """
-    out = frames_5.clone()
-    keep = {idx_center, idx_a, idx_b}
-    center = frames_5[:, idx_center]
-    for i in range(frames_5.shape[1]):
+    out = frames_win.clone()
+    keep = {center_idx, idx_a, idx_b}
+    center = frames_win[:, center_idx]
+    for i in range(frames_win.shape[1]):
         if i not in keep:
             out[:, i] = center
     return out
@@ -89,6 +92,13 @@ class DeAltHDRRealModel(BaseModel):
         self.sensitivity = opt.get('sensitivity', 15.0)
         self.exposure_types = ['long', 'short']
 
+        # Sliding window configuration
+        self.window_size = opt.get('window_size', 5)
+        assert self.window_size % 2 == 1 and self.window_size >= 3, \
+            f"window_size must be odd and >=3, got {self.window_size}"
+        self.half_window = self.window_size // 2
+        self.center_idx = self.half_window   # center frame position in the tensor
+
         if self.is_train:
             self.net_g.train()
             self.net_g_ema.eval()
@@ -117,9 +127,9 @@ class DeAltHDRRealModel(BaseModel):
             frame_idx = 0
         self.lq = lq.to(self.device)
         if torch.is_tensor(frame_idx):
-            self.start_frame_idx = int(frame_idx.reshape(-1)[0].item()) + _IDX_CENTER
+            self.start_frame_idx = int(frame_idx.reshape(-1)[0].item()) + self.center_idx
         else:
-            self.start_frame_idx = int(frame_idx) + _IDX_CENTER
+            self.start_frame_idx = int(frame_idx) + self.center_idx
 
     def _exposure_type_for_batch(self, current_iter):
         """Match supervised DeAltHDR training: alternate long/short by iteration."""
@@ -154,8 +164,8 @@ class DeAltHDRRealModel(BaseModel):
         loss_dict['l_ema'] = torch.tensor(0.0, device=self.device)
 
         input_5 = self.lq
-        idx_a, idx_b = sample_motion_subset_indices()
-        input_subset = build_subset_input(input_5, idx_a, idx_b)
+        idx_a, idx_b = sample_motion_subset_indices(self.window_size, self.center_idx)
+        input_subset = build_subset_input(input_5, idx_a, idx_b, self.center_idx)
         exposure_type = self._exposure_type_for_batch(current_iter)
 
         with torch.cuda.amp.autocast():

@@ -33,6 +33,13 @@ class DeAltHDRModel(BaseModel):
     def __init__(self, opt):
         super(DeAltHDRModel, self).__init__(opt)
         self.net_g = create_video_model(opt)
+        # torch.compile: JIT 编译加速（kernel fusion）
+        # mode="default" 避免 CUDA graphs 的显存开销（动态 batch size 不适用 reduce-overhead）
+        try:
+            self.net_g = torch.compile(self.net_g, mode="default")
+            print("[INFO] torch.compile enabled (mode=default)")
+        except Exception as e:
+            print(f"[WARN] torch.compile failed: {e}, falling back to eager mode")
         self.net_g = self.model_to_device(self.net_g)
         self.n_sequence = opt['n_sequence']
         load_path = self.opt['path'].get('pretrain_network_g', None)
@@ -50,13 +57,26 @@ class DeAltHDRModel(BaseModel):
         # bfloat16 mixed precision training (A6000 optimal settings)
         # Note: bfloat16 does NOT need GradScaler
         print("[INFO] Using bfloat16 mixed precision training (A6000 optimal)")
+        # 诊断：确认优化是否生效
+        print(f"[DIAG] TF32 matmul: {torch.backends.cuda.matmul.allow_tf32}")
+        print(f"[DIAG] TF32 cudnn:  {torch.backends.cudnn.allow_tf32}")
+        print(f"[DIAG] Flash SDP:  {torch.backends.cuda.flash_sdp_enabled()}")
+        print(f"[DIAG] MemEff SDP: {torch.backends.cuda.mem_efficient_sdp_enabled()}")
         self.temporal_spynet = SPyNet().to(self.device)
         self.lambda_temporal = opt.get("lambda_temporal", 0.1)
+        self.lambda_temporal_warmup_iters = opt.get("lambda_temporal_warmup_iters", 10000)
+        self.lambda_temporal_start_iter = opt.get("lambda_temporal_start_iter", 0)
         
         # Training mode configuration
         self.training_mode = opt.get('training_mode', 'mixed')
         self.use_dual_encoder = opt.get('use_dual_encoder', True)
         self.exposure_types = ['long', 'short']  # Alternating exposure types
+
+        # Sliding window configuration
+        self.window_size = opt.get('window_size', 5)
+        assert self.window_size % 2 == 1 and self.window_size >= 3, \
+            f"window_size must be odd and >=3, got {self.window_size}"
+        self.half_window = self.window_size // 2
 
     def init_training_settings(self):
         self.net_g.train()
@@ -151,96 +171,99 @@ class DeAltHDRModel(BaseModel):
         loss_dict['l_temporal'] = torch.tensor(0.0, device=self.device)
 
         frame_num = self.lq.shape[1]
+        B = self.lq.shape[0]
 
         batch_mode = random.choice(['optical_flow', 'attention', 'mixed', 'mixed'])
         batch_sensitivity = self.get_sensitivity_for_sample(batch_mode)
 
+        half_win = self.half_window
+        num_windows = frame_num - 2 * half_win  # e.g., 7 - 2*1 = 5
+
+        # ====== Step 1: 收集所有滑动窗口的输入 ======
+        window_inputs = []
+        window_targets = []
+        for j in range(half_win, frame_num - half_win):
+            target = self.gt[:, j, :, :, :]
+            input_frames = torch.stack(
+                [self.lq[:, j + offset, :, :, :] for offset in range(-half_win, half_win + 1)],
+                dim=1
+            )
+            window_inputs.append(input_frames)
+            window_targets.append(target)
+
+        # ====== Step 2: 合并为大 batch，一次前向（dual_encoder=False 时 exposure_type 被忽略） ======
+        batched_input = torch.cat(window_inputs, dim=0)  # [B*num_windows, T, C, H, W]
+        with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
+            batched_out, _, _ = self.net_g(
+                batched_input, None, None,
+                exposure_type='long',
+                training_mode=batch_mode,
+                sensitivity=batch_sensitivity
+            )
+
+        # ====== Step 3: 恢复为 [num_windows, B, C, H, W] ======
+        batched_out = batched_out.view(num_windows, B, *batched_out.shape[1:])
+
+        # ====== Step 4: 随机选一个窗口算 VGG loss（其他窗口只算 L1） ======
+        vgg_window_idx = random.randint(0, num_windows - 1)
+
         prev_out_g = None
+        for j in range(num_windows):
+            out_g = batched_out[j]         # [B, C, H, W]
+            target = window_targets[j]      # [B, C, H, W]
+            actual_j = half_win + j         # 原始帧索引
 
-        for j in range(2, frame_num - 2):
-            target_g_images = self.gt[:, j, :, :, :]
-            is_long = self.expos[:, j] > 1.0  # [B] bool: True=long exposure, False=short
-
-            input_frames = torch.stack([
-                self.lq[:, j-2, :, :, :],
-                self.lq[:, j-1, :, :, :],
-                self.lq[:, j, :, :, :],
-                self.lq[:, j+1, :, :, :],
-                self.lq[:, j+2, :, :, :]
-            ], dim=1)
-
-            if is_long.all():
-                with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
-                    out_g, _, _ = self.net_g(
-                        input_frames, None, None,
-                        exposure_type='long',
-                        training_mode=batch_mode,
-                        sensitivity=batch_sensitivity
-                    )
-            elif (~is_long).all():
-                with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
-                    out_g, _, _ = self.net_g(
-                        input_frames, None, None,
-                        exposure_type='short',
-                        training_mode=batch_mode,
-                        sensitivity=batch_sensitivity
-                    )
-            else:
-                B = target_g_images.shape[0]
-                with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
-                    if is_long.any():
-                        out_long, _, _ = self.net_g(
-                            input_frames[is_long], None, None,
-                            exposure_type='long',
-                            training_mode=batch_mode,
-                            sensitivity=batch_sensitivity
-                        )
-                    if (~is_long).any():
-                        out_short, _, _ = self.net_g(
-                            input_frames[~is_long], None, None,
-                            exposure_type='short',
-                            training_mode=batch_mode,
-                            sensitivity=batch_sensitivity
-                        )
-                out_g = torch.empty(B, *out_long.shape[1:], device=target_g_images.device, dtype=out_long.dtype)
-                if is_long.any():
-                    out_g[is_long] = out_long
-                if (~is_long).any():
-                    out_g[~is_long] = out_short
-
-            # All loss computation in fp32 to prevent fp16 overflow.
-            # out_g can be fp16; .float() ensures tone mapping and loss are fp32.
             out_g_fp32 = out_g.float()
+            out_g_tm = torch.log1p(5000.0 * out_g_fp32.clamp(min=0)) / _LOG_DENOM
 
-            # Temporal loss: L_time = ||O_t - W(O_{t-1}, F_{t->t-1})||_1
+            # Temporal loss
             if j > 0 and prev_out_g is not None:
-                cur_lq  = self.lq[:, j,     :, :, :].float()
-                prev_lq = self.lq[:, j - 1, :, :, :].float()
+                cur_lq  = self.lq[:, actual_j,     :, :, :].float()
+                prev_lq = self.lq[:, actual_j - 1, :, :, :].float()
                 flow_ch = min(3, cur_lq.shape[1])
                 with torch.no_grad():
                     flow = self.temporal_spynet(cur_lq[:, :flow_ch], prev_lq[:, :flow_ch])
                 warped_prev = warp(prev_out_g.detach().float(), flow)
-                loss_dict['l_temporal'] = loss_dict['l_temporal'] + self.loss(out_g_fp32, warped_prev)
+                warped_prev_tm = torch.log1p(5000.0 * warped_prev.clamp(min=0)) / _LOG_DENOM
+                loss_dict['l_temporal'] = loss_dict['l_temporal'] + self.loss(out_g_tm, warped_prev_tm)
 
             prev_out_g = out_g
 
-            # Reconstruction loss in tone-mapped domain (Eq. 9-10), always fp32
-            out_g_tm = torch.log1p(5000.0 * out_g_fp32.clamp(min=0)) / _LOG_DENOM
-            tgt_tm   = torch.log1p(5000.0 * target_g_images.float().clamp(min=0)) / _LOG_DENOM
-            l_pix  = self.loss(out_g_tm, tgt_tm)
-            vgg_pix = self.vggloss(out_g_tm, tgt_tm)
-            loss_dict['l_pix'] = loss_dict['l_pix'] + l_pix + 0.5 * vgg_pix
-        
-        # 非线性 域调试信息
-        if current_iter % 100 == 0:
-            print(f"DEBUG iter={current_iter}: Raw GT max={target_g_images.max().item():.3f}, "
-                  f"miu_law(out) mean={out_g_tm.mean().item():.3f},  miu_law(gt) mean={tgt_tm.mean().item():.3f}, "
-                  f"l_pix={loss_dict['l_pix'].item():.4f}, l_temporal={loss_dict['l_temporal'].item():.6f}")
+            # L1 loss（所有窗口）
+            tgt_tm = torch.log1p(5000.0 * target.float().clamp(min=0)) / _LOG_DENOM
+            l_pix = self.loss(out_g_tm, tgt_tm)
 
-        effective_frame_num = max(frame_num - 4, 1)
-        loss_dict['l_pix'] = loss_dict['l_pix'] / effective_frame_num
-        loss_dict['l_temporal'] = loss_dict['l_temporal'] / max(effective_frame_num - 1, 1)
-        l_total = loss_dict['l_pix'] + self.lambda_temporal * loss_dict['l_temporal']
+            # VGG loss（仅随机选中窗口）
+            if j == vgg_window_idx:
+                vgg_pix = self.vggloss(out_g_tm, tgt_tm)
+            else:
+                vgg_pix = torch.tensor(0.0, device=self.device)
+
+            loss_dict['l_pix'] = loss_dict['l_pix'] + l_pix + 0.5 * vgg_pix
+
+        # Debug 信息（用最后一个窗口）
+        if current_iter % 100 == 0:
+            last_out = batched_out[-1].float()
+            last_tm  = torch.log1p(5000.0 * last_out.clamp(min=0)) / _LOG_DENOM
+            last_tgt = window_targets[-1]
+            last_gt_tm = torch.log1p(5000.0 * last_tgt.float().clamp(min=0)) / _LOG_DENOM
+            print(f"DEBUG iter={current_iter}: out_g raw [mean={last_out.mean().item():.4f} max={last_out.max().item():.3f} min={last_out.min().item():.4f}], "
+                  f"GT raw max={last_tgt.max().item():.3f}, "
+                  f"mu(out)={last_tm.mean().item():.3f} mu(gt)={last_gt_tm.mean().item():.3f}, "
+                  f"l_pix={loss_dict['l_pix'].item():.4f} l_temporal={loss_dict['l_temporal'].item():.6f}")
+
+        loss_dict['l_pix'] = loss_dict['l_pix'] / num_windows
+        loss_dict['l_temporal'] = loss_dict['l_temporal'] / max(num_windows - 1, 1)
+
+        # Temporal loss warmup with start delay:
+        #   iter <  start_iter  → lambda_t = 0  (no temporal loss)
+        #   iter >= start_iter  → lambda_t = λ * min(1, (iter - start) / warmup_iters)
+        if current_iter < self.lambda_temporal_start_iter:
+            lambda_t = 0.0
+        else:
+            elapsed = current_iter - self.lambda_temporal_start_iter
+            lambda_t = self.lambda_temporal * min(1.0, elapsed / max(1, self.lambda_temporal_warmup_iters))
+        l_total = loss_dict['l_pix'] + lambda_t * loss_dict['l_temporal']
 
         # Skip batch if loss is NaN/Inf to avoid weight corruption
         if torch.isnan(l_total) or torch.isinf(l_total):
@@ -265,19 +288,18 @@ class DeAltHDRModel(BaseModel):
             k_cache, v_cache = None, None
             has_expos = hasattr(self, 'expos') and self.expos is not None
 
-            for j in range(2, frame_num - 2):
+            half_win = self.half_window
+
+            for j in range(half_win, frame_num - half_win):
                 target_g_images = self.gt[:, j, :, :, :]    
                 if has_expos:
                     is_long = self.expos[:, j] > 1.0
 
-                # Prepare input frames: T-2, T-1, T, T+1, T+2
-                input_frames = torch.stack([
-                    self.lq[:, j-2, :, :, :],  # T-2
-                    self.lq[:, j-1, :, :, :],  # T-1
-                    self.lq[:, j, :, :, :],    # T
-                    self.lq[:, j+1, :, :, :],  # T+1
-                    self.lq[:, j+2, :, :, :]   # T+2
-                ], dim=1)  # [B, 5, C, H, W]
+                # Build input window: [j-half_win, ..., j, ..., j+half_win]
+                input_frames = torch.stack(
+                    [self.lq[:, j + offset, :, :, :] for offset in range(-half_win, half_win + 1)],
+                    dim=1
+                )  # [B, window_size, C, H, W]
 
                 # Use mixed mode for testing with specified sensitivity
                 if has_expos and not (is_long.all() or (~is_long).all()):
