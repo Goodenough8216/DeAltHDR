@@ -66,6 +66,7 @@ class DeAltHDRModel(BaseModel):
         self.lambda_temporal = opt.get("lambda_temporal", 0.1)
         self.lambda_temporal_warmup_iters = opt.get("lambda_temporal_warmup_iters", 10000)
         self.lambda_temporal_start_iter = opt.get("lambda_temporal_start_iter", 0)
+        self.lambda_temporal_start_iter = opt.get("lambda_temporal_start_iter", 0)
         
         # Training mode configuration
         self.training_mode = opt.get('training_mode', 'mixed')
