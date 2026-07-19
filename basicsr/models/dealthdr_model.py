@@ -33,13 +33,6 @@ class DeAltHDRModel(BaseModel):
     def __init__(self, opt):
         super(DeAltHDRModel, self).__init__(opt)
         self.net_g = create_video_model(opt)
-        # torch.compile: JIT 编译加速（kernel fusion）
-        # mode="default" 避免 CUDA graphs 的显存开销（动态 batch size 不适用 reduce-overhead）
-        try:
-            self.net_g = torch.compile(self.net_g, mode="default")
-            print("[INFO] torch.compile enabled (mode=default)")
-        except Exception as e:
-            print(f"[WARN] torch.compile failed: {e}, falling back to eager mode")
         self.net_g = self.model_to_device(self.net_g)
         self.n_sequence = opt['n_sequence']
         load_path = self.opt['path'].get('pretrain_network_g', None)
@@ -57,11 +50,6 @@ class DeAltHDRModel(BaseModel):
         # bfloat16 mixed precision training (A6000 optimal settings)
         # Note: bfloat16 does NOT need GradScaler
         print("[INFO] Using bfloat16 mixed precision training (A6000 optimal)")
-        # 诊断：确认优化是否生效
-        print(f"[DIAG] TF32 matmul: {torch.backends.cuda.matmul.allow_tf32}")
-        print(f"[DIAG] TF32 cudnn:  {torch.backends.cudnn.allow_tf32}")
-        print(f"[DIAG] Flash SDP:  {torch.backends.cuda.flash_sdp_enabled()}")
-        print(f"[DIAG] MemEff SDP: {torch.backends.cuda.mem_efficient_sdp_enabled()}")
         self.temporal_spynet = SPyNet().to(self.device)
         self.lambda_temporal = opt.get("lambda_temporal", 0.1)
         self.lambda_temporal_warmup_iters = opt.get("lambda_temporal_warmup_iters", 10000)
@@ -180,9 +168,10 @@ class DeAltHDRModel(BaseModel):
         half_win = self.half_window
         num_windows = frame_num - 2 * half_win  # e.g., 7 - 2*1 = 5
 
-        # ====== Step 1: 收集所有滑动窗口的输入 ======
+        # ====== Step 1: 收集所有滑动窗口的输入，同时记录中心帧曝光 ======
         window_inputs = []
         window_targets = []
+        window_is_long = []  # 每个窗口的中心帧是否为长曝光
         for j in range(half_win, frame_num - half_win):
             target = self.gt[:, j, :, :, :]
             input_frames = torch.stack(
@@ -191,19 +180,33 @@ class DeAltHDRModel(BaseModel):
             )
             window_inputs.append(input_frames)
             window_targets.append(target)
+            window_is_long.append((self.expos[:, j] > 1.0).all().item())
 
-        # ====== Step 2: 合并为大 batch，一次前向（dual_encoder=False 时 exposure_type 被忽略） ======
-        batched_input = torch.cat(window_inputs, dim=0)  # [B*num_windows, T, C, H, W]
-        with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
-            batched_out, _, _ = self.net_g(
-                batched_input, None, None,
-                exposure_type='long',
-                training_mode=batch_mode,
-                sensitivity=batch_sensitivity
-            )
+        # ====== Step 2: 按中心帧曝光分组，分别 forward ======
+        long_indices = [i for i, is_l in enumerate(window_is_long) if is_l]
+        short_indices = [i for i, is_l in enumerate(window_is_long) if not is_l]
 
-        # ====== Step 3: 恢复为 [num_windows, B, C, H, W] ======
-        batched_out = batched_out.view(num_windows, B, *batched_out.shape[1:])
+        # 预分配结果 tensor
+        first_out_shape = None
+        batched_out_parts = {}  # index -> output
+
+        for exp_type, indices in [('long', long_indices), ('short', short_indices)]:
+            if not indices:
+                continue
+            group_input = torch.cat([window_inputs[i] for i in indices], dim=0)
+            with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
+                group_out, _, _ = self.net_g(
+                    group_input, None, None,
+                    exposure_type=exp_type,
+                    training_mode=batch_mode,
+                    sensitivity=batch_sensitivity
+                )
+            group_out = group_out.view(len(indices), B, *group_out.shape[1:])
+            for k, idx in enumerate(indices):
+                batched_out_parts[idx] = group_out[k]
+
+        # ====== Step 3: 按原始顺序拼回 [num_windows, B, C, H, W] ======
+        batched_out = torch.stack([batched_out_parts[i] for i in range(num_windows)], dim=0)
 
         # ====== Step 4: 随机选一个窗口算 VGG loss（其他窗口只算 L1） ======
         vgg_window_idx = random.randint(0, num_windows - 1)

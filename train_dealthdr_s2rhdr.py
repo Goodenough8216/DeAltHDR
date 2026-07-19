@@ -32,10 +32,18 @@ import torch.distributed as dist
 import os
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
-# A6000 Ampere 架构优化：开启 TF32 加速（Flash SDP 默认启用）
-torch.backends.cuda.matmul.allow_tf32 = True
-torch.backends.cudnn.allow_tf32 = True
-print("[INFO] TF32 enabled for A6000 Ampere acceleration")
+# PyTorch 2.x fix: Disable Flash Attention and Memory Efficient Attention
+# Force using math implementation for better numerical stability
+try:
+    torch.backends.cuda.enable_flash_sdp(False)
+    torch.backends.cuda.enable_mem_efficient_sdp(False)
+    torch.backends.cuda.enable_math_sdp(True)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    print("[INFO] Disabled Flash Attention and Memory Efficient Attention")
+except AttributeError:
+    # PyTorch 1.x doesn't have these attributes
+    pass
 
 def parse_options(is_train=True):
     parser = argparse.ArgumentParser()

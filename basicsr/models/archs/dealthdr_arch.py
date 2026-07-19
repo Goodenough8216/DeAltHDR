@@ -1104,6 +1104,7 @@ class DeAltHDR(nn.Module):
         
         # Crop to original size (H, W extracted before padding on line 827)
         out = out[:, :, :H, :W]
+        out = F.softplus(out, beta=20)  # 平滑非负，处处有梯度
         
         return out, k_cached, v_cached
     
