@@ -3,8 +3,8 @@ model_type: DeAltHDRModel
 scale: 1
 num_gpu: 1
 manual_seed: 10
-n_sequence: 11 # dataloader 每次采样的总帧数，必须 >= window_size ；目前让窗口滑5次，比窗口大小正好大4
-window_size: 7 # 滑动窗口大小（奇数，>=3），如 5 = T-2,T-1,T,T+1,T+2
+n_sequence: 9 # dataloader 每次采样的总帧数，必须 >= window_size ；目前让窗口滑5次，比窗口大小正好大4
+window_size: 5 # 滑动窗口大小（奇数，>=3），如 5 = T-2,T-1,T,T+1,T+2
 dir_data: ['/hdd2/wjc/dataset/S2RHDR_Dataset/train/']
 n_colors: 3
 rgb_range: 1
@@ -19,7 +19,7 @@ model: dealthdr_arch
 # DeAltHDR specific parameters
 use_dual_encoder: True # True 
 training_mode: mixed  # 'optical_flow', 'attention', 'mixed'
-num_frames_tocache: 6  # = window_size - 1, FHR 缓存的邻居帧数
+num_frames_tocache: 4  # = window_size - 1, FHR 缓存的邻居帧数
 sensitivity: 15.0  # Default sensitivity parameter for FGMA (s=15 for balanced mode)
 lambda_temporal: 0.05  # Temporal consistency loss weight (halved from default 0.1)
 lambda_temporal_warmup_iters: 20000  # Linear warmup iters for lambda_temporal (0 → target)
